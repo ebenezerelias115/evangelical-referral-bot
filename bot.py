@@ -55,8 +55,11 @@ async def member_update(
     if not event:
         return
 
-    if event.chat.type != "channel":
-        return
+    if (
+    event.chat.type != "channel"
+    or event.chat.username != CHANNEL_ID.lstrip("@")
+):
+    return
 
     old = event.old_chat_member.status
     new = event.new_chat_member.status
