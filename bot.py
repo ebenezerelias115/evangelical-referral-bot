@@ -1,5 +1,6 @@
 import os
 import logging
+import asyncio
 
 from supabase import create_client
 from telegram import Update
@@ -10,7 +11,9 @@ from telegram.ext import (
     ContextTypes,
 )
 
-# ---------------- CONFIGURATION ----------------
+# ==================================================
+# CONFIGURATION
+# ==================================================
 
 TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.environ["CHANNEL_ID"]
@@ -34,7 +37,9 @@ logger = logging.getLogger(__name__)
 db = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 
-# ---------------- DATABASE ----------------
+# ==================================================
+# DATABASE FUNCTIONS
+# ==================================================
 
 def save_invite(link, owner_id):
     return db.table("invite_links").upsert({
@@ -71,9 +76,14 @@ def get_ranking():
     )
 
 
-# ---------------- START COMMAND ----------------
+# ==================================================
+# START COMMAND
+# ==================================================
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
 
     user = update.effective_user
 
@@ -95,7 +105,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-# ---------------- TRACK NEW MEMBERS ----------------
+# ==================================================
+# TRACK NEW MEMBERS
+# ==================================================
 
 async def member_update(
     update: Update,
@@ -107,7 +119,7 @@ async def member_update(
     if not event:
         return
 
-    # Confirm that the update comes from our channel.
+    # Confirm that this update comes from our channel.
     if event.chat.type != "channel":
         return
 
@@ -125,14 +137,14 @@ async def member_update(
     old_status = event.old_chat_member.status
     new_status = event.new_chat_member.status
 
-    # Count only new joins.
+    # Only count new members joining the channel.
     if old_status not in ("left", "kicked"):
         return
 
     if new_status not in ("member", "administrator"):
         return
 
-    # The join must use a tracked invitation link.
+    # Only count people joining through tracked links.
     if not event.invite_link:
         return
 
@@ -177,7 +189,9 @@ async def member_update(
     )
 
 
-# ---------------- PERSONAL STATISTICS ----------------
+# ==================================================
+# PERSONAL STATISTICS
+# ==================================================
 
 async def stats(
     update: Update,
@@ -193,7 +207,9 @@ async def stats(
     )
 
 
-# ---------------- LEADERBOARD ----------------
+# ==================================================
+# TOP 10 LEADERBOARD
+# ==================================================
 
 async def top(
     update: Update,
@@ -219,7 +235,9 @@ async def top(
     await update.message.reply_text(message)
 
 
-# ---------------- ADMIN REPORT ----------------
+# ==================================================
+# ADMIN REPORT
+# ==================================================
 
 async def admin_report(
     update: Update,
@@ -251,7 +269,9 @@ async def admin_report(
     await update.message.reply_text(message)
 
 
-# ---------------- ERROR HANDLER ----------------
+# ==================================================
+# ERROR HANDLER
+# ==================================================
 
 async def error_handler(
     update: object,
@@ -264,9 +284,16 @@ async def error_handler(
     )
 
 
-# ---------------- APPLICATION ----------------
+# ==================================================
+# APPLICATION STARTUP
+# ==================================================
 
 def main():
+
+    # FIX: Create and set an event loop before
+    # python-telegram-bot starts its webhook.
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
 
     app = Application.builder().token(TOKEN).build()
 
