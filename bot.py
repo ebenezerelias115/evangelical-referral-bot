@@ -1,7 +1,6 @@
-
 import os
-import sqlite3
 import logging
+from supabase import create_client
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -10,33 +9,18 @@ from telegram.ext import (
     ContextTypes,
 )
 
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
 TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.environ["CHANNEL_ID"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
+SUPABASE_URL = os.environ["SUPABASE_URL"]
+SUPABASE_KEY = os.environ["SUPABASE_KEY"]
+RENDER_URL = os.environ["RENDER_EXTERNAL_URL"]
+WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 
-DB = "referrals.db"
-
-logging.basicConfig(level=logging.INFO)
-
-
-def connect():
-    return sqlite3.connect(DB)
-
-
-def initialize_db():
-    with connect() as db:
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS invite_links (
-                link TEXT PRIMARY KEY,
-                owner_id INTEGER NOT NULL
-            )
-        """)
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS referrals (
-                referred_id INTEGER PRIMARY KEY,
-                referrer_id INTEGER NOT NULL
-            )
-        """)
+db = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -47,97 +31,119 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         name=f"Referral {user.id}"
     )
 
-    with connect() as db:
-        db.execute(
-            "INSERT OR IGNORE INTO invite_links VALUES (?, ?)",
-            (link.invite_link, user.id)
-        )
+    db.table("invite_links").upsert({
+        "link": link.invite_link,
+        "owner_id": user.id
+    }).execute()
 
     await update.message.reply_text(
         "Welcome to Evangelical Christians Evangelism "
         "and Discipleship Ministry!\n\n"
         "Your personal invitation link:\n"
         f"{link.invite_link}\n\n"
-        "Commands:\n"
-        "/stats - Your invitation count\n"
-        "/top - Top 10 inviters"
+        "Use /stats to check your invitations.\n"
+        "Use /top to see the leaderboard."
     )
 
 
-async def member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def member_update(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
     event = update.chat_member
 
-    if not event or str(event.chat.id) != CHANNEL_ID:
+    if not event:
         return
 
-    old_status = event.old_chat_member.status
-    new_status = event.new_chat_member.status
-
-    if old_status not in ("left", "kicked"):
+    if event.chat.type != "channel":
         return
 
-    if new_status not in ("member", "administrator"):
+    old = event.old_chat_member.status
+    new = event.new_chat_member.status
+
+    if old not in ("left", "kicked"):
         return
 
-    invite = event.invite_link
+    if new not in ("member", "administrator"):
+        return
 
-    if not invite:
+    if not event.invite_link:
         return
 
     referred_id = event.new_chat_member.user.id
 
-    with connect() as db:
-        result = db.execute(
-            "SELECT owner_id FROM invite_links WHERE link = ?",
-            (invite.invite_link,)
-        ).fetchone()
+    if referred_id == event.from_user.id:
+        pass
 
-        if not result:
-            return
+    result = db.table("invite_links").select(
+        "owner_id"
+    ).eq(
+        "link", event.invite_link.invite_link
+    ).execute()
 
-        referrer_id = result[0]
+    if not result.data:
+        return
 
-        if referrer_id == referred_id:
-            return
+    referrer_id = result.data[0]["owner_id"]
 
-        db.execute(
-            "INSERT OR IGNORE INTO referrals VALUES (?, ?)",
-            (referred_id, referrer_id)
-        )
+    if referrer_id == referred_id:
+        return
+
+    existing = db.table("referrals").select(
+        "referred_id"
+    ).eq(
+        "referred_id", referred_id
+    ).execute()
+
+    if existing.data:
+        return
+
+    db.table("referrals").insert({
+        "referred_id": referred_id,
+        "referrer_id": referrer_id
+    }).execute()
+
+    logger.info("Recorded referral for user %s", referrer_id)
 
 
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
-    with connect() as db:
-        result = db.execute(
-            "SELECT COUNT(*) FROM referrals WHERE referrer_id = ?",
-            (uid,)
-        ).fetchone()
+    result = db.table("referrals").select(
+        "referred_id", count="exact"
+    ).eq("referrer_id", uid).execute()
 
     await update.message.reply_text(
-        f"Your successful invitations: {result[0]}"
+        f"Your successful invitations: {result.count or 0}"
     )
 
 
 async def top(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    with connect() as db:
-        ranking = db.execute("""
-            SELECT referrer_id, COUNT(*) AS total
-            FROM referrals
-            GROUP BY referrer_id
-            ORDER BY total DESC, referrer_id ASC
-            LIMIT 10
-        """).fetchall()
+    result = db.table("referrals").select(
+        "referrer_id"
+    ).execute()
+
+    counts = {}
+
+    for row in result.data:
+        uid = row["referrer_id"]
+        counts[uid] = counts.get(uid, 0) + 1
+
+    ranking = sorted(
+        counts.items(),
+        key=lambda item: (-item[1], item[0])
+    )[:10]
 
     if not ranking:
-        await update.message.reply_text("No referrals recorded yet.")
+        await update.message.reply_text(
+            "No referrals recorded yet."
+        )
         return
 
     message = "🏆 TOP 10 REFERRERS\n\n"
 
     for rank, (uid, count) in enumerate(ranking, 1):
-        message += f"{rank}. User {uid}: {count} invitations\n"
+        message += f"{rank}. User {uid}: {count}\n"
 
     await update.message.reply_text(message)
 
@@ -150,16 +156,25 @@ async def admin_report(
         await update.message.reply_text("Administrator only.")
         return
 
-    with connect() as db:
-        ranking = db.execute("""
-            SELECT referrer_id, COUNT(*) AS total
-            FROM referrals
-            GROUP BY referrer_id
-            ORDER BY total DESC, referrer_id ASC
-        """).fetchall()
+    result = db.table("referrals").select(
+        "referrer_id"
+    ).execute()
+
+    counts = {}
+
+    for row in result.data:
+        uid = row["referrer_id"]
+        counts[uid] = counts.get(uid, 0) + 1
+
+    ranking = sorted(
+        counts.items(),
+        key=lambda item: (-item[1], item[0])
+    )
 
     if not ranking:
-        await update.message.reply_text("No referrals recorded yet.")
+        await update.message.reply_text(
+            "No referrals recorded yet."
+        )
         return
 
     message = "ADMIN REFERRAL LEADERBOARD\n\n"
@@ -171,8 +186,6 @@ async def admin_report(
 
 
 def main():
-    initialize_db()
-
     app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
@@ -187,7 +200,14 @@ def main():
         )
     )
 
-    app.run_polling(
+    port = int(os.environ.get("PORT", "10000"))
+
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=port,
+        url_path="telegram",
+        webhook_url=f"{RENDER_URL}/telegram",
+        secret_token=WEBHOOK_SECRET,
         allowed_updates=["message", "chat_member"]
     )
 
